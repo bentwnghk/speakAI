@@ -632,8 +632,13 @@ export default function AdminDashboardPage() {
     const renumbered = merged.map((s, i) => ({ ...s, sortOrder: i + 1 }));
 
     // renumbered[i] corresponds to samples[i] (same slots), so pair by index.
+    // A row needs a PATCH when its id moved to a different slot OR its number
+    // changed (e.g. sparse values densified). Comparing sortOrder values alone
+    // would miss permutations entirely: renumbering is dense 1..N, so every
+    // slot holds the same value before and after a reorder.
     const changed = renumbered.filter(
-      (s, i) => samples[i].sortOrder !== s.sortOrder
+      (s, i) =>
+        samples[i].id !== s.id || samples[i].sortOrder !== s.sortOrder
     );
     if (changed.length === 0) return;
 
