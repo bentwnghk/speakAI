@@ -7,8 +7,10 @@ DROP TABLE IF EXISTS "account" CASCADE;
 DROP TABLE IF EXISTS "verification_token" CASCADE;
 DROP TABLE IF EXISTS "user" CASCADE;
 DROP TYPE IF EXISTS voice CASCADE;
+DROP TYPE IF EXISTS sample_level CASCADE;
 
 CREATE TYPE voice AS ENUM ('nova', 'alloy', 'phoebe', 'adam', 'ava', 'ollie');
+CREATE TYPE sample_level AS ENUM ('easy', 'medium', 'hard');
 
 CREATE TABLE "user" (
   "id" text PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -130,5 +132,24 @@ CREATE TABLE "assessments" (
 CREATE INDEX "sign_in_logs_userId_idx" ON "sign_in_logs"("userId");
 CREATE INDEX "sign_in_logs_createdAt_idx" ON "sign_in_logs"("createdAt");
 CREATE INDEX "assessments_user_idx" ON "assessments"("userId");
+
+CREATE TABLE "sample_texts" (
+  "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
+  "title" VARCHAR(120),
+  "content" TEXT NOT NULL,
+  "level" sample_level NOT NULL DEFAULT 'easy',
+  "sortOrder" INTEGER NOT NULL DEFAULT 0,
+  "enabled" BOOLEAN NOT NULL DEFAULT TRUE,
+  "createdAt" TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+-- Starter samples shown in the assessment picker until admins add their own
+-- (mirrors the seed in add-sample-texts.sql for existing databases).
+INSERT INTO "sample_texts" ("id", "title", "content", "level", "sortOrder", "enabled") VALUES
+  ('a1e2c3d4-0001-4a5b-8c6d-000000000001', 'Quick Brown Fox', 'The quick brown fox jumps over the lazy dog.', 'easy', 1, TRUE),
+  ('a1e2c3d4-0002-4a5b-8c6d-000000000002', 'A Wonderful Day', 'The weather is wonderful today, perfect for a walk in the park.', 'easy', 2, TRUE),
+  ('a1e2c3d4-0003-4a5b-8c6d-000000000003', 'Seashells', 'She sells seashells by the seashore.', 'medium', 3, TRUE),
+  ('a1e2c3d4-0004-4a5b-8c6d-000000000004', 'Woodchuck', 'How much wood would a woodchuck chuck if a woodchuck could chuck wood?', 'hard', 4, TRUE),
+  ('a1e2c3d4-0005-4a5b-8c6d-000000000005', 'Peter Piper', 'Peter Piper picked a peck of pickled peppers.', 'hard', 5, TRUE);
 
 COMMIT;
