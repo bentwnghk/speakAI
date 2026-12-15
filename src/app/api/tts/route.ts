@@ -3,8 +3,8 @@ import { auth } from "@/lib/auth";
 import { generateTtsAudio, VOICE_MAP, estimateTtsCost, normalizeHeadingPunctuation } from "@/lib/tts";
 import { db } from "@/lib/db";
 import { generations } from "@/lib/db/schema";
-import { eq, desc, count, gt, and, or, isNull } from "drizzle-orm";
 import { deductCredits, getUserBalance } from "@/lib/db/credits";
+import { listGenerationsPage } from "@/lib/db/history";
 
 function getExpiresAt(): Date {
   const days = parseInt(process.env.AUDIO_RETENTION_DAYS || "365", 10);
@@ -145,50 +145,15 @@ export async function GET(request: NextRequest) {
     100,
     Math.max(1, Number(searchParams.get("limit")) || 10)
   );
-  const offset = (page - 1) * limit;
 
-  const whereClause = and(
-    eq(generations.userId, session.user.id),
-    or(
-      isNull(generations.expiresAt),
-      gt(generations.expiresAt, new Date())
-    )
-  );
-
-  const [userGenerations, totalResult] = await Promise.all([
-    db
-      .select()
-      .from(generations)
-      .where(whereClause)
-      .orderBy(desc(generations.createdAt))
-      .limit(limit)
-      .offset(offset),
-    db
-      .select({ count: count() })
-      .from(generations)
-      .where(whereClause),
-  ]);
-
-  const total = totalResult[0]?.count ?? 0;
+  // Slim projection: transcript/segments are intentionally excluded and are
+  // loaded on demand via /api/generations/[id] when a card is opened.
+  const data = await listGenerationsPage(session.user.id, page, limit);
 
   return NextResponse.json({
-    items: userGenerations.map((g) => ({
-      id: g.id,
-      title: g.title,
-      transcript: g.transcript,
-      voice: g.voice,
-      speed: g.speed,
-      audioUrl: `/api/audio/${g.id}`,
-      segments: g.segments
-        ? (JSON.parse(g.segments) as unknown[])
-        : undefined,
-      ttsCost: g.ttsCost,
-      createdAt: g.createdAt,
-      expiresAt: g.expiresAt,
-    })),
-    total,
+    ...data,
     page,
     limit,
-    totalPages: Math.ceil(total / limit),
+    totalPages: Math.ceil(data.total / limit),
   });
 }

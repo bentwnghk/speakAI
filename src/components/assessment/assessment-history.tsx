@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import dynamic from "next/dynamic";
 import {
   Trash2,
   Clock,
@@ -18,14 +19,6 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { ScoreOverview } from "@/components/assessment/score-overview";
-import { TranscriptView } from "@/components/assessment/transcript-view";
-import { ErrorSummary } from "@/components/assessment/error-summary";
-import { ReferenceAudioSection } from "@/components/assessment/reference-audio-section";
-import { WordDetail } from "@/components/assessment/word-detail";
-import { PhonemeAnalysis } from "@/components/assessment/phoneme-analysis";
-import { FeedbackCard } from "@/components/assessment/feedback-card";
-import { StressAnalysis } from "@/components/assessment/stress-analysis";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -41,23 +34,44 @@ import type {
   PronunciationScores,
 } from "@/types/assessment";
 import { type AssessmentFilter, filterWords } from "@/types/assessment";
+import type { AssessmentListItem, HistoryPage } from "@/types/history";
+
+// Detail-view-only components are code-split so they are not part of the
+// initial /history page bundle; their chunks load when a record is opened.
+const ScoreOverview = dynamic(
+  () => import("@/components/assessment/score-overview").then((m) => m.ScoreOverview)
+);
+const TranscriptView = dynamic(
+  () => import("@/components/assessment/transcript-view").then((m) => m.TranscriptView)
+);
+const ErrorSummary = dynamic(
+  () => import("@/components/assessment/error-summary").then((m) => m.ErrorSummary)
+);
+const ReferenceAudioSection = dynamic(
+  () => import("@/components/assessment/reference-audio-section").then((m) => m.ReferenceAudioSection)
+);
+const WordDetail = dynamic(
+  () => import("@/components/assessment/word-detail").then((m) => m.WordDetail)
+);
+const PhonemeAnalysis = dynamic(
+  () => import("@/components/assessment/phoneme-analysis").then((m) => m.PhonemeAnalysis)
+);
+const FeedbackCard = dynamic(
+  () => import("@/components/assessment/feedback-card").then((m) => m.FeedbackCard)
+);
+const StressAnalysis = dynamic(
+  () => import("@/components/assessment/stress-analysis").then((m) => m.StressAnalysis)
+);
 
 interface AssessmentHistoryProps {
   t: Record<string, string>;
   ht: Record<string, string>;
+  /** First page preloaded by the server component — skips the initial client fetch. */
+  initialData?: HistoryPage<AssessmentListItem>;
 }
 
-interface HistoryItem {
-  id: string;
-  referenceText: string;
-  recognizedText: string;
-  durationMs: number;
-  pronScore: number;
-  cost: number;
-  hasAudio: boolean;
-  expiresAt: string | null;
-  createdAt: string;
-}
+/** List rows use the slim projection; heavy fields come from the detail fetch. */
+type HistoryItem = AssessmentListItem;
 
 function formatDate(dateStr: string): string {
   return new Date(dateStr).toLocaleString("en-HK", {
@@ -80,16 +94,18 @@ function getDaysUntilExpiry(expiresAt: string | null): number | null {
 
 const PAGE_SIZE_OPTIONS = [10, 20, 30, 50] as const;
 
-export function AssessmentHistory({ t, ht }: AssessmentHistoryProps) {
-  const [items, setItems] = useState<HistoryItem[]>([]);
-  const [loading, setLoading] = useState(true);
+export function AssessmentHistory({ t, ht, initialData }: AssessmentHistoryProps) {
+  const [items, setItems] = useState<HistoryItem[]>(
+    initialData?.items ?? []
+  );
+  const [loading, setLoading] = useState(!initialData);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SavedAssessment | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [errorFilter, setErrorFilter] = useState<AssessmentFilter>("All");
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(10);
-  const [total, setTotal] = useState(0);
+  const [total, setTotal] = useState(initialData?.total ?? 0);
 
   const handleWordCost = useCallback((cost: number) => {
     setDetail((prev) => {
@@ -113,10 +129,7 @@ export function AssessmentHistory({ t, ht }: AssessmentHistoryProps) {
       });
       const res = await fetch(`/api/assessment?${params}`);
       if (!res.ok) throw new Error("Failed");
-      const data = (await res.json()) as {
-        items: HistoryItem[];
-        total: number;
-      };
+      const data = (await res.json()) as HistoryPage<HistoryItem>;
       setItems(data.items);
       setTotal(data.total);
     } catch {
@@ -126,7 +139,15 @@ export function AssessmentHistory({ t, ht }: AssessmentHistoryProps) {
     }
   }, [t, page, limit]);
 
+  // With server-preloaded data the first effect run is a no-op; page,
+  // page-size or locale changes trigger a client fetch.
+  const skipInitialLoad = useRef(Boolean(initialData));
+
   useEffect(() => {
+    if (skipInitialLoad.current) {
+      skipInitialLoad.current = false;
+      return;
+    }
     void loadHistory();
   }, [loadHistory]);
 

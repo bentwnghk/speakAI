@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useSession } from "next-auth/react";
+import { useState, useEffect, useRef } from "react";
+import dynamic from "next/dynamic";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -33,25 +33,23 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { AudioPlayer } from "@/components/audio-player";
-import { KaraokeText } from "@/components/karaoke-text";
 import { formatVoiceBadge } from "@/lib/constants";
 import { useUserSettings } from "@/hooks/use-settings";
 import { useTextSelectionPopover } from "@/hooks/use-text-selection";
-import type { Segment } from "@/types/karaoke";
+import type {
+  GenerationDetail,
+  GenerationListItem,
+  HistoryPage,
+} from "@/types/history";
 
-interface Generation {
-  id: string;
-  title: string;
-  transcript: string;
-  voice: string;
-  speed: number;
-  audioUrl: string;
-  segments?: Segment[];
-  ttsCost: string | null;
-  createdAt: string;
-  expiresAt: string | null;
-}
+// Detail-view-only components are code-split so they are not part of the
+// initial /history page bundle.
+const AudioPlayer = dynamic(
+  () => import("@/components/audio-player").then((m) => m.AudioPlayer)
+);
+const KaraokeText = dynamic(
+  () => import("@/components/karaoke-text").then((m) => m.KaraokeText)
+);
 
 function formatHongKongDateTime(dateStr: string): string {
   return new Date(dateStr).toLocaleString("en-HK", {
@@ -89,7 +87,9 @@ function getDaysUntilExpiry(expiresAt: string | null): number | null {
   return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
 }
 
-function downloadAudio(gen: Generation) {
+function downloadAudio(
+  gen: Pick<GenerationListItem, "audioUrl" | "createdAt">
+) {
   const ts = formatDownloadTimestamp(gen.createdAt);
   const filename = `MrNg-SpeakAI-audio-${ts}.mp3`;
 
@@ -112,30 +112,43 @@ function downloadAudio(gen: Generation) {
 
 const PAGE_SIZE_OPTIONS = [10, 20, 30, 50] as const;
 
-export function HistoryList() {
-  const { data: session } = useSession();
-  const [generations, setGenerations] = useState<Generation[]>([]);
-  const [loading, setLoading] = useState(true);
+interface HistoryListProps {
+  /** First page preloaded by the server component — skips the initial client fetch. */
+  initialData?: HistoryPage<GenerationListItem>;
+}
+
+export function HistoryList({ initialData }: HistoryListProps) {
+  const [generations, setGenerations] = useState<GenerationListItem[]>(
+    initialData?.items ?? []
+  );
+  const [loading, setLoading] = useState(!initialData);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [loadedGeneration, setLoadedGeneration] =
-    useState<Generation | null>(null);
+    useState<GenerationDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [karaokeActive, setKaraokeActive] = useState(false);
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(10);
-  const [total, setTotal] = useState(0);
+  const [total, setTotal] = useState(initialData?.total ?? 0);
   const { t } = useUserSettings();
   const detailSel = useTextSelectionPopover();
 
   const totalPages = Math.ceil(total / limit);
 
+  // With server-preloaded data the first effect run is a no-op; any page or
+  // page-size change (or a missing preload) triggers a client fetch.
+  const skipInitialFetch = useRef(Boolean(initialData));
+
   useEffect(() => {
-    if (session) {
-      void fetchGenerations();
+    if (skipInitialFetch.current) {
+      skipInitialFetch.current = false;
+      return;
     }
-  }, [session, page, limit]);
+    void fetchGenerations();
+  }, [page, limit]);
 
   const fetchGenerations = async () => {
     setLoading(true);
@@ -146,10 +159,7 @@ export function HistoryList() {
       });
       const res = await fetch(`/api/tts?${params}`);
       if (res.ok) {
-        const data = (await res.json()) as {
-          items: Generation[];
-          total: number;
-        };
+        const data = (await res.json()) as HistoryPage<GenerationListItem>;
         setGenerations(data.items);
         setTotal(data.total);
       }
@@ -157,6 +167,26 @@ export function HistoryList() {
       toast.error(t.history.loadFailed);
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Transcript/segments are no longer part of the list payload; fetch the
+  // full record when a card is opened.
+  const handleOpenDetail = async (item: GenerationListItem) => {
+    if (detailLoading) return;
+    setDetailLoading(true);
+    try {
+      const res = await fetch(`/api/generations/${item.id}`);
+      if (!res.ok) throw new Error("Failed to load generation");
+      const data = (await res.json()) as GenerationDetail;
+      setAudioCurrentTime(0);
+      setIsAudioPlaying(false);
+      setKaraokeActive(false);
+      setLoadedGeneration(data);
+    } catch {
+      toast.error(t.history.loadFailed);
+    } finally {
+      setDetailLoading(false);
     }
   };
 
@@ -377,7 +407,16 @@ export function HistoryList() {
         </div>
       </div>
 
-      {generations.map((gen) => {
+      {detailLoading && (
+        <div className="space-y-2">
+          {[1, 2].map((i) => (
+            <div key={i} className="h-16 animate-pulse rounded-lg bg-muted" />
+          ))}
+        </div>
+      )}
+
+      {!detailLoading &&
+        generations.map((gen) => {
         const daysLeft = getDaysUntilExpiry(gen.expiresAt);
         const nearExpiry = daysLeft !== null && daysLeft <= 14;
         return (
@@ -443,12 +482,7 @@ export function HistoryList() {
                   variant="ghost"
                   size="icon"
                   className="size-8"
-                  onClick={() => {
-                    setAudioCurrentTime(0);
-                    setIsAudioPlaying(false);
-                    setKaraokeActive(false);
-                    setLoadedGeneration(gen);
-                  }}
+                  onClick={() => void handleOpenDetail(gen)}
                   title={t.history.loadSession}
                 >
                   <Play className="size-4" />

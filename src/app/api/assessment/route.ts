@@ -3,8 +3,8 @@ import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { assessments } from "@/lib/db/schema";
 import { deductCredits, refundCredits } from "@/lib/db/credits";
+import { listAssessmentsPage } from "@/lib/db/history";
 import { analyzeStress } from "@/lib/stress";
-import { eq, desc, sql, or, isNull, gt, and } from "drizzle-orm";
 import { z } from "zod";
 import { mkdir, writeFile } from "fs/promises";
 import { join } from "path";
@@ -149,46 +149,18 @@ export async function GET(request: Request) {
   }
 
   const { searchParams } = new URL(request.url);
-  const page = parseInt(searchParams.get("page") || "1");
-  const limit = parseInt(searchParams.get("limit") || "10");
-  const offset = (page - 1) * limit;
-
-  const notExpired = or(
-    isNull(assessments.expiresAt),
-    gt(assessments.expiresAt, new Date())
+  const page = Math.max(1, Number(searchParams.get("page")) || 1);
+  const limit = Math.min(
+    100,
+    Math.max(1, Number(searchParams.get("limit")) || 10)
   );
 
-  const [countResult] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(assessments)
-    .where(and(eq(assessments.userId, session.user.id), notExpired));
-
-  const items = await db
-    .select({
-      id: assessments.id,
-      referenceText: assessments.referenceText,
-      recognizedText: assessments.recognizedText,
-      durationMs: assessments.durationMs,
-      accuracyScore: assessments.accuracyScore,
-      fluencyScore: assessments.fluencyScore,
-      completenessScore: assessments.completenessScore,
-      prosodyScore: assessments.prosodyScore,
-      pronScore: assessments.pronScore,
-      words: assessments.words,
-      cost: assessments.cost,
-      hasAudio: sql<boolean>`${assessments.audioPath} IS NOT NULL`,
-      expiresAt: assessments.expiresAt,
-      createdAt: assessments.createdAt,
-    })
-    .from(assessments)
-    .where(and(eq(assessments.userId, session.user.id), notExpired))
-    .orderBy(desc(assessments.createdAt))
-    .limit(limit)
-    .offset(offset);
+  // Slim projection: recognizedText, per-dimension scores and the words JSONB
+  // are intentionally excluded and are loaded on demand via /api/assessment/[id].
+  const data = await listAssessmentsPage(session.user.id, page, limit);
 
   return NextResponse.json({
-    items,
-    total: countResult.count,
+    ...data,
     page,
     limit,
   });

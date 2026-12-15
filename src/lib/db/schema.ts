@@ -72,21 +72,28 @@ export const voiceEnum = pgEnum("voice", [
   "ollie",
 ]);
 
-export const generations = pgTable("generation", {
-  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
-  userId: text("userId")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  title: varchar("title", { length: 500 }).notNull(),
-  transcript: text("transcript").notNull(),
-  voice: voiceEnum("voice").notNull().default("nova"),
-  speed: integer("speed").notNull().default(100),
-  audioPath: text("audioPath").notNull(),
-  segments: text("segments"),
-  ttsCost: text("ttsCost"),
-  createdAt: timestamp("createdAt", { mode: "date" }).defaultNow().notNull(),
-  expiresAt: timestamp("expiresAt", { mode: "date" }),
-});
+export const generations = pgTable(
+  "generation",
+  {
+    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+    userId: text("userId")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    title: varchar("title", { length: 500 }).notNull(),
+    transcript: text("transcript").notNull(),
+    voice: voiceEnum("voice").notNull().default("nova"),
+    speed: integer("speed").notNull().default(100),
+    audioPath: text("audioPath").notNull(),
+    segments: text("segments"),
+    ttsCost: text("ttsCost"),
+    createdAt: timestamp("createdAt", { mode: "date" }).defaultNow().notNull(),
+    expiresAt: timestamp("expiresAt", { mode: "date" }),
+  },
+  (table) => [
+    // History list queries filter by userId and sort by createdAt.
+    index("generation_user_created_idx").on(table.userId, table.createdAt),
+  ]
+);
 
 export const credits = pgTable("credits", {
   userId: text("userId")
@@ -152,7 +159,11 @@ export const assessments = pgTable(
     createdAt: timestamp("createdAt", { mode: "date" }).defaultNow().notNull(),
     expiresAt: timestamp("expiresAt", { mode: "date" }),
   },
-  (table) => [index("assessments_user_idx").on(table.userId)]
+  (table) => [
+    // History list queries filter by userId and sort by createdAt; the
+    // composite index covers the old userId-only index.
+    index("assessments_user_created_idx").on(table.userId, table.createdAt),
+  ]
 );
 
 export const sampleLevelEnum = pgEnum("sample_level", [

@@ -64,6 +64,7 @@ CREATE TABLE "generation" (
 
 CREATE INDEX "account_provider_idx" ON "account"("provider", "providerAccountId");
 CREATE INDEX "verification_token_idx" ON "verification_token"("identifier", "token");
+CREATE INDEX "generation_user_created_idx" ON "generation"("userId", "createdAt");
 
 CREATE TABLE "credits" (
   "userId" TEXT NOT NULL PRIMARY KEY REFERENCES "user"("id") ON DELETE CASCADE,
@@ -131,7 +132,7 @@ CREATE TABLE "assessments" (
 
 CREATE INDEX "sign_in_logs_userId_idx" ON "sign_in_logs"("userId");
 CREATE INDEX "sign_in_logs_createdAt_idx" ON "sign_in_logs"("createdAt");
-CREATE INDEX "assessments_user_idx" ON "assessments"("userId");
+CREATE INDEX "assessments_user_created_idx" ON "assessments"("userId", "createdAt");
 
 CREATE TABLE "sample_texts" (
   "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
