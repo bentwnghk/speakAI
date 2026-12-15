@@ -15,6 +15,8 @@ interface AudioPlayerProps {
   onPlayStateChange?: (isPlaying: boolean) => void;
   onStop?: () => void;
   onEnded?: () => void;
+  /** When true, playback pauses and controls are disabled (e.g. while the microphone is recording). */
+  paused?: boolean;
 }
 
 function formatDownloadTimestamp(dateStr: string): string {
@@ -32,7 +34,7 @@ function formatDownloadTimestamp(dateStr: string): string {
     .replace(/[/:, ]/g, "-");
 }
 
-export function AudioPlayer({ src, title, createdAt, onTimeUpdate, onPlayStateChange, onStop, onEnded }: AudioPlayerProps) {
+export function AudioPlayer({ src, title, createdAt, onTimeUpdate, onPlayStateChange, onStop, onEnded, paused }: AudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -111,6 +113,16 @@ export function AudioPlayer({ src, title, createdAt, onTimeUpdate, onPlayStateCh
     onPlayStateChange?.(false);
     onTimeUpdate?.(0);
   }, [src]);
+
+  // External pause request (e.g. microphone recording started) — stop playback
+  // so the recording does not pick up the reference audio.
+  useEffect(() => {
+    if (!paused) return;
+    const audio = audioRef.current;
+    if (audio && !audio.paused) audio.pause();
+    setIsPlaying(false);
+    onPlayStateChangeRef.current?.(false);
+  }, [paused]);
 
   const togglePlay = () => {
     const audio = audioRef.current;
@@ -213,6 +225,7 @@ export function AudioPlayer({ src, title, createdAt, onTimeUpdate, onPlayStateCh
             size="icon"
             className="shrink-0 rounded-full"
             onClick={togglePlay}
+            disabled={paused}
           >
             {isPlaying ? (
               <Pause className="size-4" />
@@ -226,7 +239,7 @@ export function AudioPlayer({ src, title, createdAt, onTimeUpdate, onPlayStateCh
             size="icon"
             className="shrink-0 rounded-full"
             onClick={handleStop}
-            disabled={!isPlaying && currentTime === 0}
+            disabled={paused || (!isPlaying && currentTime === 0)}
           >
             <StopCircle className="size-4" />
           </Button>
@@ -241,6 +254,7 @@ export function AudioPlayer({ src, title, createdAt, onTimeUpdate, onPlayStateCh
             step={0.1}
             onValueChange={handleSeek}
             className="flex-1"
+            disabled={paused}
           />
 
           <span className="text-xs text-muted-foreground w-10 tabular-nums">

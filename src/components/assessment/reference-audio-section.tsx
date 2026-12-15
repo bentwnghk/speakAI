@@ -11,6 +11,13 @@ import { AudioPlayer } from "@/components/audio-player";
 import { KaraokeText } from "@/components/karaoke-text";
 import type { Segment } from "@/types/karaoke";
 
+/** Reference audio generated in this session (audio path, karaoke segments and TTS cost). */
+export interface GeneratedReferenceAudio {
+  audioPath: string;
+  segments: Segment[];
+  cost: number;
+}
+
 interface ReferenceAudioSectionProps {
   referenceText: string;
   t: Record<string, string>;
@@ -18,10 +25,14 @@ interface ReferenceAudioSectionProps {
   hasReferenceAudio?: boolean;
   /** Karaoke segments persisted with the assessment's reference audio. */
   referenceSegments?: Segment[] | null;
+  /** True while the microphone is recording — pauses playback so the recording stays clean. */
+  paused?: boolean;
   onCostUpdate?: (cost: number) => void;
+  /** Called after a successful generation so the parent can attach the audio to a not-yet-saved assessment. */
+  onGenerated?: (info: GeneratedReferenceAudio) => void;
 }
 
-export function ReferenceAudioSection({ referenceText, t, assessmentId, hasReferenceAudio, referenceSegments, onCostUpdate }: ReferenceAudioSectionProps) {
+export function ReferenceAudioSection({ referenceText, t, assessmentId, hasReferenceAudio, referenceSegments, paused, onCostUpdate, onGenerated }: ReferenceAudioSectionProps) {
   const [refAudioUrl, setRefAudioUrl] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [voice, setVoice] = useState("Female 1");
@@ -43,6 +54,11 @@ export function ReferenceAudioSection({ referenceText, t, assessmentId, hasRefer
       setKaraokeActive(true);
     }
   }, [refIsPlaying]);
+
+  // Recording started — hide the frozen karaoke view along with the paused playback.
+  useEffect(() => {
+    if (paused) setKaraokeActive(false);
+  }, [paused]);
 
   // Switching to a different assessment (e.g. admin detail view) — drop
   // session-generated audio state so persisted data for the new record
@@ -92,6 +108,7 @@ export function ReferenceAudioSection({ referenceText, t, assessmentId, hasRefer
       void refreshBalance();
       const cost = parseFloat(data.ttsCost ?? "0");
       onCostUpdate?.(cost);
+      onGenerated?.({ audioPath: data.audioPath, segments: data.segments ?? [], cost });
       toast.info(
         (t.referenceAudioCost ?? "Reference audio generated — HK${cost} deducted")
           .replace("${cost}", data.ttsCost ?? "0.00")
@@ -136,6 +153,7 @@ export function ReferenceAudioSection({ referenceText, t, assessmentId, hasRefer
           ) : null}
           <AudioPlayer
             src={refAudioUrl}
+            paused={paused}
             onTimeUpdate={setRefCurrentTime}
             onPlayStateChange={setRefIsPlaying}
             onStop={() => setKaraokeActive(false)}

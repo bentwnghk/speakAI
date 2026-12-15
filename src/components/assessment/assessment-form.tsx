@@ -2,7 +2,7 @@
 
 import { useState, useCallback, useRef } from "react";
 import { toast } from "sonner";
-import { RotateCcw, History, Mic, FileText, SlidersHorizontal, Timer, Hand, BookOpen, Download, Clock, Coins } from "lucide-react";
+import { RotateCcw, History, Mic, FileText, SlidersHorizontal, Timer, Hand, BookOpen, Download, Clock, Coins, Lock, Plus } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -22,6 +22,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useUserSettings } from "@/hooks/use-settings";
 import { useCredits } from "@/hooks/use-credits";
 import { RecordingControls } from "./recording-controls";
@@ -32,7 +40,7 @@ import { PhonemeAnalysis } from "./phoneme-analysis";
 import { FeedbackCard } from "./feedback-card";
 import { StressAnalysis } from "./stress-analysis";
 import { ErrorSummary } from "./error-summary";
-import { ReferenceAudioSection } from "./reference-audio-section";
+import { ReferenceAudioSection, type GeneratedReferenceAudio } from "./reference-audio-section";
 import type {
   AssessmentResult,
   AssessmentDetailResult,
@@ -83,6 +91,18 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   const [savedAssessmentId, setSavedAssessmentId] = useState<string | null>(null);
   const [savedCost, setSavedCost] = useState<number | null>(null);
   const [stress, setStress] = useState<StressWord[] | null>(null);
+  const [hasRecorded, setHasRecorded] = useState(false);
+  // Bumped on "New Assessment" so ReferenceAudioSection remounts and its
+  // session-generated player state is discarded along with the old text.
+  const [sessionKey, setSessionKey] = useState(0);
+  const [newAssessmentOpen, setNewAssessmentOpen] = useState(false);
+  // Reference audio generated before the assessment is saved (no assessment id
+  // exists yet at generation time). Attached to the record via PATCH once the
+  // POST returns an id — only on the first save, because deleting an assessment
+  // removes the shared audio file, so two records must not share one audioPath.
+  const [pendingRefAudio, setPendingRefAudio] = useState<GeneratedReferenceAudio | null>(null);
+  const pendingRefAudioRef = useRef<GeneratedReferenceAudio | null>(null);
+  const refAudioAttachedRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
 
   const handleWordCost = useCallback((cost: number) => {
@@ -95,6 +115,13 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       });
     }
   }, [savedAssessmentId]);
+
+  const handleRefGenerated = useCallback((info: GeneratedReferenceAudio) => {
+    // Ref (not just state) so the async save flow reads the latest value even
+    // if handleStart's closure was memoized before the audio was generated.
+    pendingRefAudioRef.current = info;
+    setPendingRefAudio(info);
+  }, []);
   const audioChunksRef = useRef<Blob[]>([]);
   const recognizerRef = useRef<import("microsoft-cognitiveservices-speech-sdk").SpeechRecognizer | null>(null);
   const userStoppedRef = useRef(false);
@@ -102,6 +129,12 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number>(0);
   const micLevelRef = useRef<number>(0);
+
+  // Text is locked once practice has started in this session — reference audio
+  // generated, a recording made, or results shown. Editing requires the
+  // explicit "New Assessment" reset.
+  const textLocked = pendingRefAudio !== null || hasRecorded || recordingState !== "idle";
+  const recordingActive = recordingState === "recording" || recordingState === "processing";
 
   const wordCount = referenceText.trim()
     ? referenceText.trim().split(/\s+/).length
@@ -152,6 +185,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
     setSavedCost(null);
     setStress(null);
     setRecordingState("recording");
+    setHasRecorded(true);
     audioChunksRef.current = [];
     userStoppedRef.current = false;
 
@@ -596,7 +630,23 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       if (res.ok) {
         const data = (await res.json()) as { cost: number; id: string; stress: StressWord[] };
         setSavedAssessmentId(data.id);
-        setSavedCost(data.cost);
+        // Attach reference audio generated before recording. The TTS cost was
+        // already deducted at generation time; the PATCH records it on the
+        // assessment and the same amount is added to the displayed total below.
+        const pendingRef = refAudioAttachedRef.current ? null : pendingRefAudioRef.current;
+        if (pendingRef) {
+          refAudioAttachedRef.current = true;
+          void fetch(`/api/assessment/${data.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              referenceAudioPath: pendingRef.audioPath,
+              referenceSegments: pendingRef.segments,
+              additionalCost: pendingRef.cost,
+            }),
+          });
+        }
+        setSavedCost(data.cost + (pendingRef?.cost ?? 0));
         setStress(data.stress ?? null);
         toast.success(at.saved.replace("${cost}", data.cost.toFixed(2)));
         void refreshBalance();
@@ -646,7 +696,23 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
     setErrorFilter("All");
   }
 
+  // Deliberate full reset: clears the results view, the session-generated
+  // reference audio and the text itself, unlocking a fresh assessment.
+  // "Try Again" (handleReset) deliberately keeps text + reference audio.
+  function handleConfirmNewAssessment() {
+    handleReset();
+    setSavedCost(null);
+    setReferenceText("");
+    setPendingRefAudio(null);
+    pendingRefAudioRef.current = null;
+    refAudioAttachedRef.current = false;
+    setHasRecorded(false);
+    setSessionKey((k) => k + 1);
+    setNewAssessmentOpen(false);
+  }
+
   function handleSample(key: string) {
+    if (textLocked) return;
     const sample = at[key];
     if (sample) setReferenceText(sample);
   }
@@ -668,7 +734,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
           <CardTitle className="flex items-center justify-between">
             <span className="flex items-center gap-1.5"><FileText className="size-4" />{at.referenceText}</span>
             <Select onValueChange={handleSample}>
-              <SelectTrigger className="w-40">
+              <SelectTrigger className="w-40" disabled={textLocked}>
                 <SelectValue placeholder={<span className="flex items-center gap-1.5"><BookOpen className="size-3.5" />{at.sampleTexts}</span>} />
               </SelectTrigger>
               <SelectContent>
@@ -688,8 +754,25 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
             onChange={(e) => setReferenceText(e.target.value)}
             placeholder={at.referencePlaceholder}
             rows={4}
-            disabled={recordingState === "recording"}
+            disabled={textLocked}
           />
+          {textLocked && !recordingActive && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Lock className="size-3.5 shrink-0" />
+                <span className="truncate">{at.textLocked}</span>
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 gap-1 text-xs"
+                onClick={() => setNewAssessmentOpen(true)}
+              >
+                <Plus className="size-3.5" />
+                {at.newAssessment}
+              </Button>
+            </div>
+          )}
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>
               {at.wordCount.replace("{count}", String(wordCount))}{" "}
@@ -697,6 +780,20 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
               {at.estimatedCost.replace("${cost}", pricePerMinHkd.toFixed(2))}
             </span>
           </div>
+
+          <Separator />
+
+          <ReferenceAudioSection
+            key={sessionKey}
+            referenceText={referenceText}
+            t={at}
+            assessmentId={savedAssessmentId ?? undefined}
+            hasReferenceAudio={false}
+            referenceSegments={pendingRefAudio?.segments}
+            paused={recordingState === "recording"}
+            onCostUpdate={handleWordCost}
+            onGenerated={handleRefGenerated}
+          />
 
           <Separator />
 
@@ -746,10 +843,16 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
           <CardHeader>
             <div className="flex items-center justify-between">
               <CardTitle>{at.results}</CardTitle>
-              <Button variant="outline" size="sm" onClick={handleReset}>
-                <RotateCcw className="size-4" />
-                {at.tryAgain}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => setNewAssessmentOpen(true)}>
+                  <Plus className="size-4" />
+                  {at.newAssessment}
+                </Button>
+                <Button variant="outline" size="sm" onClick={handleReset}>
+                  <RotateCcw className="size-4" />
+                  {at.tryAgain}
+                </Button>
+              </div>
             </div>
           </CardHeader>
           <CardContent className="space-y-6">
@@ -841,10 +944,6 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
               </TabsContent>
             </Tabs>
 
-            <Separator />
-
-            <ReferenceAudioSection referenceText={referenceText} t={at} assessmentId={savedAssessmentId ?? undefined} hasReferenceAudio={false} onCostUpdate={handleWordCost} />
-
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
               <span className="flex items-center gap-1">
                 <Clock className="size-3" />
@@ -880,6 +979,23 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
           {at.viewHistory}
         </Button>
       </Link>
+
+      <Dialog open={newAssessmentOpen} onOpenChange={setNewAssessmentOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{at.newAssessmentTitle}</DialogTitle>
+            <DialogDescription>{at.newAssessmentDesc}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setNewAssessmentOpen(false)}>
+              {t.common.cancel}
+            </Button>
+            <Button onClick={handleConfirmNewAssessment}>
+              {at.newAssessmentConfirm}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
