@@ -22,33 +22,33 @@ SELECT
   'a1e2c3d4-0001-4a5b-8c6d-000000000001',
   'Quick Brown Fox',
   'The quick brown fox jumps over the lazy dog.',
-  'easy', 1, true
+  'easy'::sample_level, 1, true
 WHERE NOT EXISTS (SELECT 1 FROM "sample_texts")
 UNION ALL
 SELECT
   'a1e2c3d4-0002-4a5b-8c6d-000000000002',
   'A Wonderful Day',
   'The weather is wonderful today, perfect for a walk in the park.',
-  'easy', 2, true
+  'easy'::sample_level, 2, true
 WHERE NOT EXISTS (SELECT 1 FROM "sample_texts")
 UNION ALL
 SELECT
   'a1e2c3d4-0003-4a5b-8c6d-000000000003',
   'Seashells',
   'She sells seashells by the seashore.',
-  'medium', 3, true
+  'medium'::sample_level, 3, true
 WHERE NOT EXISTS (SELECT 1 FROM "sample_texts")
 UNION ALL
 SELECT
   'a1e2c3d4-0004-4a5b-8c6d-000000000004',
   'Woodchuck',
   'How much wood would a woodchuck chuck if a woodchuck could chuck wood?',
-  'hard', 4, true
+  'hard'::sample_level, 4, true
 WHERE NOT EXISTS (SELECT 1 FROM "sample_texts")
 UNION ALL
 SELECT
   'a1e2c3d4-0005-4a5b-8c6d-000000000005',
   'Peter Piper',
   'Peter Piper picked a peck of pickled peppers.',
-  'hard', 5, true
+  'hard'::sample_level, 5, true
 WHERE NOT EXISTS (SELECT 1 FROM "sample_texts");
