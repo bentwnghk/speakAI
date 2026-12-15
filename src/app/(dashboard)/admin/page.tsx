@@ -75,6 +75,9 @@ const TOUCH_DRAG_EDGE_ZONE = 80;
 // Touch auto-scroll speed (px per frame) at the very edge, tapering to 0
 // toward the zone's inner boundary.
 const TOUCH_DRAG_MAX_SPEED = 14;
+// Auto-scroll stays idle for this long (ms) after a drag starts, so grabbing
+// a row that already sits inside an edge zone doesn't yank the page on grab.
+const TOUCH_AUTOSCROLL_DELAY = 300;
 
 interface GenerationRow {
   id: string;
@@ -440,6 +443,7 @@ export default function AdminDashboardPage() {
     lastY: number;
     sampleId: string;
     started: boolean;
+    startedAt: number;
   } | null>(null);
   const autoScrollFrameRef = useRef<number | null>(null);
 
@@ -474,15 +478,26 @@ export default function AdminDashboardPage() {
       autoScrollFrameRef.current = null;
       return;
     }
-    const edgeBottom = window.innerHeight - TOUCH_DRAG_EDGE_ZONE;
-    const y = st.lastY;
     let delta = 0;
-    if (y < TOUCH_DRAG_EDGE_ZONE) {
-      delta = -Math.round(
-        ((TOUCH_DRAG_EDGE_ZONE - y) / TOUCH_DRAG_EDGE_ZONE) * TOUCH_DRAG_MAX_SPEED
-      );
-    } else if (y > edgeBottom) {
-      delta = Math.round(((y - edgeBottom) / TOUCH_DRAG_EDGE_ZONE) * TOUCH_DRAG_MAX_SPEED);
+    // Grace period so a row grabbed inside an edge zone (common on phones,
+    // where the table sits low on screen) doesn't yank the page on grab.
+    if (performance.now() - st.startedAt >= TOUCH_AUTOSCROLL_DELAY) {
+      const edgeBottom = window.innerHeight - TOUCH_DRAG_EDGE_ZONE;
+      const doc = document.documentElement;
+      const y = st.lastY;
+      if (y < TOUCH_DRAG_EDGE_ZONE && window.scrollY > 0) {
+        delta = -Math.round(
+          ((TOUCH_DRAG_EDGE_ZONE - y) / TOUCH_DRAG_EDGE_ZONE) *
+            TOUCH_DRAG_MAX_SPEED
+        );
+      } else if (
+        y > edgeBottom &&
+        window.scrollY + window.innerHeight < doc.scrollHeight
+      ) {
+        delta = Math.round(
+          ((y - edgeBottom) / TOUCH_DRAG_EDGE_ZONE) * TOUCH_DRAG_MAX_SPEED
+        );
+      }
     }
     if (delta !== 0) {
       window.scrollBy(0, delta);
@@ -513,6 +528,7 @@ export default function AdminDashboardPage() {
       lastY: e.clientY,
       sampleId: sample.id,
       started: false,
+      startedAt: 0,
     };
   }
 
@@ -530,28 +546,38 @@ export default function AdminDashboardPage() {
         return;
       }
       st.started = true;
+      st.startedAt = performance.now();
       setDragSampleId(st.sampleId);
       startTouchAutoScroll();
     }
     updateTouchDragOver(e.clientX, e.clientY);
   }
 
-  function handleHandlePointerUp(e: ReactPointerEvent) {
-    const st = touchDragRef.current;
-    touchDragRef.current = null;
-    if (!st || e.pointerId !== st.pointerId || !st.started) return;
-    const target = findSampleRowAt(e.clientX, e.clientY);
+  // Shared by pointerup and pointercancel so an OS-level cancellation
+  // (long-press menu, notification shade) mid-drag commits the pending move
+  // at the finger's last position instead of silently discarding it.
+  function finishTouchDrag(sampleId: string, x: number, y: number) {
+    const target = findSampleRowAt(x, y);
     if (target) {
-      handleSampleDrop(target, st.sampleId);
+      handleSampleDrop(target, sampleId);
     } else {
       // Released outside the table — cancel the move.
       clearSampleDrag();
     }
   }
 
-  function handleHandlePointerCancel() {
+  function handleHandlePointerUp(e: ReactPointerEvent) {
+    const st = touchDragRef.current;
     touchDragRef.current = null;
-    clearSampleDrag();
+    if (!st || e.pointerId !== st.pointerId || !st.started) return;
+    finishTouchDrag(st.sampleId, e.clientX, e.clientY);
+  }
+
+  function handleHandlePointerCancel(e: ReactPointerEvent) {
+    const st = touchDragRef.current;
+    touchDragRef.current = null;
+    if (!st || e.pointerId !== st.pointerId || !st.started) return;
+    finishTouchDrag(st.sampleId, st.lastX, st.lastY);
   }
 
   // Cancel a running auto-scroll loop if the component unmounts mid-drag.
@@ -565,6 +591,19 @@ export default function AdminDashboardPage() {
       }
       touch.current = null;
     };
+  }, []);
+
+  // Android fires a long-press context menu (~500 ms of holding still) that
+  // cancels the active pointer stream, killing a touch drag held mid-move.
+  // Suppress it while a drag is live.
+  useEffect(() => {
+    const touch = touchDragRef;
+    function preventContextMenu(e: MouseEvent) {
+      if (touch.current?.started) e.preventDefault();
+    }
+    document.addEventListener("contextmenu", preventContextMenu);
+    return () =>
+      document.removeEventListener("contextmenu", preventContextMenu);
   }, []);
 
   // Reorders within the visible (possibly level-filtered) list, splices the
@@ -1275,11 +1314,13 @@ export default function AdminDashboardPage() {
                       <td className="p-3 w-8 text-muted-foreground">
                         <span
                           className="flex touch-none select-none items-center justify-center"
+                          style={{ WebkitTouchCallout: "none" }}
                           title={t.admin.sampleDragHint}
                           onPointerDown={(e) => handleHandlePointerDown(e, s)}
                           onPointerMove={handleHandlePointerMove}
                           onPointerUp={handleHandlePointerUp}
                           onPointerCancel={handleHandlePointerCancel}
+                          onContextMenu={(e) => e.preventDefault()}
                         >
                           <GripVertical className="size-3.5" aria-hidden="true" />
                         </span>
