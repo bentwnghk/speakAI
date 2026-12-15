@@ -95,6 +95,18 @@ export type RecordingMode = "auto" | "manual";
 
 export type RecordingState = "idle" | "recording" | "processing" | "done";
 
+export type SampleLevel = "easy" | "medium" | "hard";
+
+export interface SampleText {
+  id: string;
+  title: string | null;
+  content: string;
+  level: SampleLevel;
+  sortOrder: number;
+  enabled: boolean;
+  createdAt: string;
+}
+
 export interface StressSyllable {
   text: string;
   durationMs: number;

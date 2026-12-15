@@ -1,4 +1,5 @@
 import {
+  boolean,
   index,
   integer,
   jsonb,
@@ -153,6 +154,22 @@ export const assessments = pgTable(
   },
   (table) => [index("assessments_user_idx").on(table.userId)]
 );
+
+export const sampleLevelEnum = pgEnum("sample_level", [
+  "easy",
+  "medium",
+  "hard",
+]);
+
+export const sampleTexts = pgTable("sample_texts", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  title: varchar("title", { length: 120 }),
+  content: text("content").notNull(),
+  level: sampleLevelEnum("level").notNull().default("easy"),
+  sortOrder: integer("sortOrder").notNull().default(0),
+  enabled: boolean("enabled").notNull().default(true),
+  createdAt: timestamp("createdAt", { mode: "date" }).defaultNow().notNull(),
+});
 
 export const purchases = pgTable("purchases", {
   id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),

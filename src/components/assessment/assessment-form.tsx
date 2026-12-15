@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { toast } from "sonner";
 import { RotateCcw, History, Mic, FileText, SlidersHorizontal, Timer, Hand, BookOpen, Download, Clock, Coins, Lock, Plus } from "lucide-react";
 import Link from "next/link";
@@ -18,6 +18,7 @@ import { Separator } from "@/components/ui/separator";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -49,16 +50,17 @@ import type {
   WordResult,
   PronunciationScores,
   StressWord,
+  SampleLevel,
+  SampleText,
 } from "@/types/assessment";
 import { type AssessmentFilter, filterWords } from "@/types/assessment";
 
-const SAMPLE_TEXTS = [
-  "sample1",
-  "sample2",
-  "sample3",
-  "sample4",
-  "sample5",
-] as const;
+const SAMPLE_LEVELS: SampleLevel[] = ["easy", "medium", "hard"];
+const SAMPLE_LEVEL_LABEL_KEYS: Record<SampleLevel, string> = {
+  easy: "levelEasy",
+  medium: "levelMedium",
+  hard: "levelHard",
+};
 
 interface JsonNBest {
   PronunciationAssessment: {
@@ -104,6 +106,25 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   const pendingRefAudioRef = useRef<GeneratedReferenceAudio | null>(null);
   const refAudioAttachedRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const [samples, setSamples] = useState<SampleText[]>([]);
+
+  // Admin-managed sample texts, grouped by difficulty in the picker.
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/sample-texts")
+      .then(
+        (res): Promise<{ sampleTexts?: SampleText[] } | null> =>
+          res.ok ? res.json() : Promise.resolve(null)
+      )
+      .then((data) => {
+        if (cancelled || !data) return;
+        setSamples(data.sampleTexts ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleWordCost = useCallback((cost: number) => {
     setSavedCost((prev) => (prev ?? 0) + cost);
@@ -711,10 +732,10 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
     setNewAssessmentOpen(false);
   }
 
-  function handleSample(key: string) {
+  function handleSample(id: string) {
     if (textLocked) return;
-    const sample = at[key];
-    if (sample) setReferenceText(sample);
+    const sample = samples.find((s) => s.id === id);
+    if (sample) setReferenceText(sample.content);
   }
 
   const filteredWords = filterWords(result?.words ?? [], errorFilter);
@@ -733,18 +754,34 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
         <CardHeader>
           <CardTitle className="flex items-center justify-between">
             <span className="flex items-center gap-1.5"><FileText className="size-4" />{at.referenceText}</span>
-            <Select onValueChange={handleSample}>
-              <SelectTrigger className="w-40" disabled={textLocked}>
-                <SelectValue placeholder={<span className="flex items-center gap-1.5"><BookOpen className="size-3.5" />{at.sampleTexts}</span>} />
-              </SelectTrigger>
-              <SelectContent>
-                {SAMPLE_TEXTS.map((key) => (
-                  <SelectItem key={key} value={key}>
-                    {String(at[key]).slice(0, 30)}...
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            {samples.length > 0 && (
+              <Select onValueChange={handleSample} disabled={textLocked}>
+                <SelectTrigger className="w-40" disabled={textLocked}>
+                  <SelectValue placeholder={<span className="flex items-center gap-1.5"><BookOpen className="size-3.5" />{at.sampleTexts}</span>} />
+                </SelectTrigger>
+                <SelectContent>
+                  {SAMPLE_LEVELS.map((level) => {
+                    const group = samples.filter((s) => s.level === level);
+                    if (group.length === 0) return null;
+                    return (
+                      <SelectGroup key={level}>
+                        <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
+                          {at[SAMPLE_LEVEL_LABEL_KEYS[level]] ?? level}
+                        </div>
+                        {group.map((s) => {
+                          const label = s.title || s.content;
+                          return (
+                            <SelectItem key={s.id} value={s.id}>
+                              {label.length > 30 ? `${label.slice(0, 30)}...` : label}
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectGroup>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+            )}
           </CardTitle>
 
         </CardHeader>

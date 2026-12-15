@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import {
+  useEffect,
+  useState,
+  useCallback,
+  useRef,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -13,9 +19,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -34,7 +44,13 @@ import {
   Mic,
   Clock,
   Coins,
+  BookOpen,
+  Plus,
+  Pencil,
+  Trash2,
+  GripVertical,
 } from "lucide-react";
+import { toast } from "sonner";
 import { useUserSettings } from "@/hooks/use-settings";
 import { AudioPlayer } from "@/components/audio-player";
 import { ScoreOverview } from "@/components/assessment/score-overview";
@@ -46,12 +62,19 @@ import { PhonemeAnalysis } from "@/components/assessment/phoneme-analysis";
 import { FeedbackCard } from "@/components/assessment/feedback-card";
 import { StressAnalysis } from "@/components/assessment/stress-analysis";
 import { Separator } from "@/components/ui/separator";
-import type { SavedAssessment } from "@/types/assessment";
+import type { SavedAssessment, SampleLevel, SampleText } from "@/types/assessment";
 import { type AssessmentFilter, filterWords } from "@/types/assessment";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZES = [10, 20, 30, 50, 100] as const;
 const DEFAULT_PER_PAGE = 20;
+// Finger must move this far (px) on the drag handle before a touch drag starts.
+const TOUCH_DRAG_THRESHOLD = 8;
+// Touch auto-scroll engages within this many px of the viewport top/bottom.
+const TOUCH_DRAG_EDGE_ZONE = 80;
+// Touch auto-scroll speed (px per frame) at the very edge, tapering to 0
+// toward the zone's inner boundary.
+const TOUCH_DRAG_MAX_SPEED = 14;
 
 interface GenerationRow {
   id: string;
@@ -258,6 +281,24 @@ export default function AdminDashboardPage() {
   const [assessmentDetailLoading, setAssessmentDetailLoading] = useState(false);
   const [assessmentErrorFilter, setAssessmentErrorFilter] = useState<AssessmentFilter>("All");
 
+  // Sample texts management
+  const [samples, setSamples] = useState<SampleText[]>([]);
+  const [sampleLevelFilter, setSampleLevelFilter] = useState<"all" | SampleLevel>("all");
+  const [sampleDialogOpen, setSampleDialogOpen] = useState(false);
+  const [editingSample, setEditingSample] = useState<SampleText | null>(null);
+  const [sampleForm, setSampleForm] = useState<{
+    title: string;
+    content: string;
+    level: SampleLevel;
+    sortOrder: number;
+    enabled: boolean;
+  }>({ title: "", content: "", level: "easy", sortOrder: 0, enabled: true });
+  const [sampleSaving, setSampleSaving] = useState(false);
+  const [deleteSampleTarget, setDeleteSampleTarget] = useState<SampleText | null>(null);
+  const [sampleDeleting, setSampleDeleting] = useState(false);
+  const [dragSampleId, setDragSampleId] = useState<string | null>(null);
+  const [dragOverSampleId, setDragOverSampleId] = useState<string | null>(null);
+
   const handleAssessmentWordCost = useCallback((cost: number) => {
     setAssessmentDetail((prev) => {
       if (!prev) return prev;
@@ -269,6 +310,316 @@ export default function AdminDashboardPage() {
       return { ...prev, cost: prev.cost + cost };
     });
   }, []);
+
+  const loadSamples = useCallback(async () => {
+    try {
+      const res = await fetch("/api/admin/sample-texts");
+      if (res.ok) {
+        const data = (await res.json()) as { sampleTexts: SampleText[] };
+        setSamples(data.sampleTexts || []);
+      }
+    } catch {}
+  }, []);
+
+  function openAddSample() {
+    setEditingSample(null);
+    const maxOrder = samples.reduce((max, s) => Math.max(max, s.sortOrder), 0);
+    setSampleForm({
+      title: "",
+      content: "",
+      level: "easy",
+      sortOrder: maxOrder + 1,
+      enabled: true,
+    });
+    setSampleDialogOpen(true);
+  }
+
+  function openEditSample(sample: SampleText) {
+    setEditingSample(sample);
+    setSampleForm({
+      title: sample.title ?? "",
+      content: sample.content,
+      level: sample.level,
+      sortOrder: sample.sortOrder,
+      enabled: sample.enabled,
+    });
+    setSampleDialogOpen(true);
+  }
+
+  async function submitSample() {
+    if (!sampleForm.content.trim() || sampleSaving) return;
+    setSampleSaving(true);
+    try {
+      const res = await fetch(
+        editingSample
+          ? `/api/admin/sample-texts/${editingSample.id}`
+          : "/api/admin/sample-texts",
+        {
+          method: editingSample ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: sampleForm.title.trim() || null,
+            content: sampleForm.content.trim(),
+            level: sampleForm.level,
+            sortOrder: sampleForm.sortOrder,
+            enabled: sampleForm.enabled,
+          }),
+        }
+      );
+      if (res.ok) {
+        toast.success(editingSample ? t.admin.sampleUpdated : t.admin.sampleCreated);
+        setSampleDialogOpen(false);
+        void loadSamples();
+      } else {
+        toast.error(t.admin.sampleSaveFailed);
+      }
+    } catch {
+      toast.error(t.admin.sampleSaveFailed);
+    } finally {
+      setSampleSaving(false);
+    }
+  }
+
+  async function toggleSampleEnabled(sample: SampleText, enabled: boolean) {
+    // Optimistic toggle; roll back if the server rejects it.
+    setSamples((prev) =>
+      prev.map((s) => (s.id === sample.id ? { ...s, enabled } : s))
+    );
+    try {
+      const res = await fetch(`/api/admin/sample-texts/${sample.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!res.ok) throw new Error("Failed to toggle sample text");
+    } catch {
+      setSamples((prev) =>
+        prev.map((s) => (s.id === sample.id ? { ...s, enabled: !enabled } : s))
+      );
+      toast.error(t.admin.sampleSaveFailed);
+    }
+  }
+
+  async function confirmDeleteSample() {
+    if (!deleteSampleTarget || sampleDeleting) return;
+    setSampleDeleting(true);
+    try {
+      const res = await fetch(`/api/admin/sample-texts/${deleteSampleTarget.id}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        toast.success(t.admin.sampleDeleted);
+        setDeleteSampleTarget(null);
+        void loadSamples();
+      } else {
+        toast.error(t.admin.sampleDeleteFailed);
+      }
+    } catch {
+      toast.error(t.admin.sampleDeleteFailed);
+    } finally {
+      setSampleDeleting(false);
+    }
+  }
+
+  function clearSampleDrag() {
+    stopTouchAutoScroll();
+    setDragSampleId(null);
+    setDragOverSampleId(null);
+  }
+
+  // Touch drag-and-drop: HTML5 drag events never fire on touch devices, so
+  // the row handle runs a Pointer Events gesture instead (mouse still uses
+  // native HTML5 drag). Pointer capture keeps the gesture on the handle, and
+  // touch-action:none stops the page from scrolling mid-drag. While dragging,
+  // a rAF loop auto-scrolls the page when the finger nears a viewport edge.
+  const touchDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    sampleId: string;
+    started: boolean;
+  } | null>(null);
+  const autoScrollFrameRef = useRef<number | null>(null);
+
+  function stopTouchAutoScroll() {
+    if (autoScrollFrameRef.current !== null) {
+      cancelAnimationFrame(autoScrollFrameRef.current);
+      autoScrollFrameRef.current = null;
+    }
+  }
+
+  function findSampleRowAt(x: number, y: number): SampleText | null {
+    const id = document
+      .elementFromPoint(x, y)
+      ?.closest("[data-sample-id]")
+      ?.getAttribute("data-sample-id");
+    return id ? (samples.find((s) => s.id === id) ?? null) : null;
+  }
+
+  // Sets the drop indicator unconditionally — React bails out when the value
+  // is unchanged. The rAF tick runs in a fixed closure, so it must not
+  // compare against captured state to decide whether to update.
+  function updateTouchDragOver(x: number, y: number) {
+    const st = touchDragRef.current;
+    if (!st) return;
+    const target = findSampleRowAt(x, y);
+    setDragOverSampleId(target && target.id !== st.sampleId ? target.id : null);
+  }
+
+  function touchAutoScrollTick() {
+    const st = touchDragRef.current;
+    if (!st || !st.started) {
+      autoScrollFrameRef.current = null;
+      return;
+    }
+    const edgeBottom = window.innerHeight - TOUCH_DRAG_EDGE_ZONE;
+    const y = st.lastY;
+    let delta = 0;
+    if (y < TOUCH_DRAG_EDGE_ZONE) {
+      delta = -Math.round(
+        ((TOUCH_DRAG_EDGE_ZONE - y) / TOUCH_DRAG_EDGE_ZONE) * TOUCH_DRAG_MAX_SPEED
+      );
+    } else if (y > edgeBottom) {
+      delta = Math.round(((y - edgeBottom) / TOUCH_DRAG_EDGE_ZONE) * TOUCH_DRAG_MAX_SPEED);
+    }
+    if (delta !== 0) {
+      window.scrollBy(0, delta);
+      // Rows moved under a stationary finger — refresh the drop indicator.
+      updateTouchDragOver(st.lastX, st.lastY);
+    }
+    autoScrollFrameRef.current = requestAnimationFrame(touchAutoScrollTick);
+  }
+
+  function startTouchAutoScroll() {
+    if (autoScrollFrameRef.current === null) {
+      autoScrollFrameRef.current = requestAnimationFrame(touchAutoScrollTick);
+    }
+  }
+
+  function handleHandlePointerDown(e: ReactPointerEvent, sample: SampleText) {
+    if (e.pointerType !== "touch") return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Pointer may already be inactive; the gesture just won't drag.
+    }
+    touchDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      sampleId: sample.id,
+      started: false,
+    };
+  }
+
+  function handleHandlePointerMove(e: ReactPointerEvent) {
+    const st = touchDragRef.current;
+    if (!st || e.pointerId !== st.pointerId) return;
+    st.lastX = e.clientX;
+    st.lastY = e.clientY;
+    if (!st.started) {
+      // Threshold keeps taps and scroll gestures from starting a drag.
+      if (
+        Math.hypot(e.clientX - st.startX, e.clientY - st.startY) <
+        TOUCH_DRAG_THRESHOLD
+      ) {
+        return;
+      }
+      st.started = true;
+      setDragSampleId(st.sampleId);
+      startTouchAutoScroll();
+    }
+    updateTouchDragOver(e.clientX, e.clientY);
+  }
+
+  function handleHandlePointerUp(e: ReactPointerEvent) {
+    const st = touchDragRef.current;
+    touchDragRef.current = null;
+    if (!st || e.pointerId !== st.pointerId || !st.started) return;
+    const target = findSampleRowAt(e.clientX, e.clientY);
+    if (target) {
+      handleSampleDrop(target, st.sampleId);
+    } else {
+      // Released outside the table — cancel the move.
+      clearSampleDrag();
+    }
+  }
+
+  function handleHandlePointerCancel() {
+    touchDragRef.current = null;
+    clearSampleDrag();
+  }
+
+  // Cancel a running auto-scroll loop if the component unmounts mid-drag.
+  useEffect(() => {
+    const frame = autoScrollFrameRef;
+    const touch = touchDragRef;
+    return () => {
+      if (frame.current !== null) {
+        cancelAnimationFrame(frame.current);
+        frame.current = null;
+      }
+      touch.current = null;
+    };
+  }, []);
+
+  // Reorders within the visible (possibly level-filtered) list, splices the
+  // result back into the slots the subset occupied in the full list, and
+  // renumbers sortOrder 1..N so it always stays a clean global sequence.
+  function handleSampleDrop(target: SampleText, dragIdOverride?: string) {
+    const dragId = dragIdOverride ?? dragSampleId;
+    clearSampleDrag();
+    if (!dragId || dragId === target.id) return;
+
+    const visible = filteredSamples;
+    const from = visible.findIndex((s) => s.id === dragId);
+    const to = visible.findIndex((s) => s.id === target.id);
+    if (from < 0 || to < 0) return;
+
+    const reorderedVisible = [...visible];
+    const [moved] = reorderedVisible.splice(from, 1);
+    reorderedVisible.splice(to, 0, moved);
+
+    const visibleIds = new Set(visible.map((s) => s.id));
+    const merged: SampleText[] = [];
+    let k = 0;
+    for (const s of samples) {
+      merged.push(visibleIds.has(s.id) ? reorderedVisible[k++] : s);
+    }
+    const renumbered = merged.map((s, i) => ({ ...s, sortOrder: i + 1 }));
+
+    // renumbered[i] corresponds to samples[i] (same slots), so pair by index.
+    const changed = renumbered.filter(
+      (s, i) => samples[i].sortOrder !== s.sortOrder
+    );
+    if (changed.length === 0) return;
+
+    setSamples(renumbered); // optimistic; reconciled below
+    void (async () => {
+      try {
+        const results = await Promise.all(
+          changed.map((s) =>
+            fetch(`/api/admin/sample-texts/${s.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sortOrder: s.sortOrder }),
+            })
+          )
+        );
+        if (results.some((r) => !r.ok)) {
+          toast.error(t.admin.sampleSaveFailed);
+        }
+      } catch {
+        toast.error(t.admin.sampleSaveFailed);
+      } finally {
+        void loadSamples();
+      }
+    })();
+  }
 
   useEffect(() => {
     if (!selectedId) {
@@ -447,7 +798,7 @@ export default function AdminDashboardPage() {
     }
 
     if (initialLoad.current) {
-      void Promise.all([loadGenerations(), loadPurchases(), loadSignIns(), loadAssessments()]).finally(
+      void Promise.all([loadGenerations(), loadPurchases(), loadSignIns(), loadAssessments(), loadSamples()]).finally(
         () => {
           if (!cancelled) {
             setLoading(false);
@@ -465,7 +816,17 @@ export default function AdminDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [gSortBy, gSortDesc, gPage, gPerPage, pSortBy, pSortDesc, pPage, pPerPage, sSortBy, sSortDesc, sPage, sPerPage, search, aSortBy, aSortDesc, aPage, aPerPage, aSearch]);
+  }, [gSortBy, gSortDesc, gPage, gPerPage, pSortBy, pSortDesc, pPage, pPerPage, sSortBy, sSortDesc, sPage, sPerPage, search, aSortBy, aSortDesc, aPage, aPerPage, aSearch, loadSamples]);
+
+  const sampleLevelLabels: Record<SampleLevel, string> = {
+    easy: t.assessment.levelEasy,
+    medium: t.assessment.levelMedium,
+    hard: t.assessment.levelHard,
+  };
+  const filteredSamples =
+    sampleLevelFilter === "all"
+      ? samples
+      : samples.filter((s) => s.level === sampleLevelFilter);
 
   if (loading) {
     return (
@@ -513,6 +874,19 @@ export default function AdminDashboardPage() {
               className="ml-0.5 h-4 min-w-4 px-1 text-[10px]"
             >
               {aTotal}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger
+            value="samples"
+            className="flex-1 gap-0.5 px-1 py-1.5 text-[10px] sm:gap-1 sm:px-3 sm:text-xs sm:py-2"
+          >
+            <BookOpen className="hidden sm:inline size-3" />
+            <span className="truncate">{t.admin.tabSamples}</span>
+            <Badge
+              variant="secondary"
+              className="ml-0.5 h-4 min-w-4 px-1 text-[10px]"
+            >
+              {samples.length}
             </Badge>
           </TabsTrigger>
           <TabsTrigger
@@ -799,6 +1173,187 @@ export default function AdminDashboardPage() {
                 pageOfLabel={(p, tp) => t.admin.pageOf.replace("{page}", String(p)).replace("{total}", String(tp))}
               />
             </>
+          )}
+        </TabsContent>
+
+        <TabsContent value="samples" className="mt-4 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <Select
+              value={sampleLevelFilter}
+              onValueChange={(v) => setSampleLevelFilter(v as "all" | SampleLevel)}
+            >
+              <SelectTrigger className="w-40">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t.admin.allLevels}</SelectItem>
+                <SelectItem value="easy">{t.assessment.levelEasy}</SelectItem>
+                <SelectItem value="medium">{t.assessment.levelMedium}</SelectItem>
+                <SelectItem value="hard">{t.assessment.levelHard}</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button onClick={openAddSample} className="gap-1.5">
+              <Plus className="size-4" />
+              {t.admin.addSample}
+            </Button>
+          </div>
+
+          {samples.length === 0 ? (
+            <Card>
+              <CardContent className="py-8 text-center">
+                <p className="text-muted-foreground">{t.admin.noSamples}</p>
+              </CardContent>
+            </Card>
+          ) : filteredSamples.length === 0 ? (
+            <Card>
+              <CardContent className="py-8 text-center">
+                <p className="text-muted-foreground">
+                  {t.admin.noSamplesForLevel.replace(
+                    "{level}",
+                    sampleLevelLabels[sampleLevelFilter as SampleLevel]
+                  )}
+                </p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="rounded-md border overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b bg-muted/50">
+                    <th className="p-3 w-8" aria-hidden="true" />
+                    <th className="p-3 text-left font-medium">
+                      {t.admin.colSampleContent}
+                    </th>
+                    <th className="p-3 text-left font-medium">
+                      {t.admin.colSampleLevel}
+                    </th>
+                    <th className="p-3 text-left font-medium">
+                      {t.admin.colSampleOrder}
+                    </th>
+                    <th className="p-3 text-left font-medium">
+                      {t.admin.colSampleEnabled}
+                    </th>
+                    <th className="p-3 text-left font-medium">
+                      {t.admin.colDate}
+                    </th>
+                    <th className="p-3 text-right font-medium">
+                      {t.admin.colActions}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSamples.map((s) => (
+                    <tr
+                      key={s.id}
+                      data-sample-id={s.id}
+                      draggable
+                      onDragStart={(e) => {
+                        // setData is required for Firefox to initiate the drag.
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("text/plain", s.id);
+                        setDragSampleId(s.id);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (dragOverSampleId !== s.id) setDragOverSampleId(s.id);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        handleSampleDrop(s);
+                      }}
+                      onDragEnd={clearSampleDrag}
+                      className={cn(
+                        "border-b last:border-0 hover:bg-muted/30 transition-colors cursor-grab",
+                        dragSampleId === s.id && "opacity-50 cursor-grabbing",
+                        dragOverSampleId === s.id &&
+                          dragSampleId !== null &&
+                          dragSampleId !== s.id &&
+                          "bg-muted/60 shadow-[inset_0_2px_0_0_var(--primary)]"
+                      )}
+                    >
+                      <td className="p-3 w-8 text-muted-foreground">
+                        <span
+                          className="flex touch-none select-none items-center justify-center"
+                          title={t.admin.sampleDragHint}
+                          onPointerDown={(e) => handleHandlePointerDown(e, s)}
+                          onPointerMove={handleHandlePointerMove}
+                          onPointerUp={handleHandlePointerUp}
+                          onPointerCancel={handleHandlePointerCancel}
+                        >
+                          <GripVertical className="size-3.5" aria-hidden="true" />
+                        </span>
+                      </td>
+                      <td className="p-3 max-w-[420px]">
+                        <div className="font-medium truncate">
+                          {s.title || s.content}
+                        </div>
+                        {s.title && (
+                          <div className="text-xs text-muted-foreground truncate">
+                            {s.content}
+                          </div>
+                        )}
+                      </td>
+                      <td className="p-3">
+                        <Badge
+                          className={cn(
+                            "capitalize",
+                            s.level === "easy"
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/25"
+                              : s.level === "medium"
+                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/25"
+                                : "bg-red-500/15 text-red-700 dark:text-red-400 hover:bg-red-500/25",
+                          )}
+                        >
+                          {sampleLevelLabels[s.level]}
+                        </Badge>
+                      </td>
+                      <td className="p-3 tabular-nums">{s.sortOrder}</td>
+                      <td className="p-3">
+                        <button
+                          type="button"
+                          className="cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                          onClick={() => void toggleSampleEnabled(s, !s.enabled)}
+                          aria-pressed={s.enabled}
+                          aria-label={t.admin.sampleEnabled}
+                        >
+                          <Badge variant={s.enabled ? "default" : "outline"}>
+                            {s.enabled
+                              ? t.admin.sampleEnabledOn
+                              : t.admin.sampleEnabledOff}
+                          </Badge>
+                        </button>
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        {formatDateHK(s.createdAt)}
+                      </td>
+                      <td className="p-3">
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="size-8"
+                            onClick={() => openEditSample(s)}
+                            aria-label={t.admin.edit}
+                          >
+                            <Pencil className="size-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="size-8 text-destructive hover:text-destructive"
+                            onClick={() => setDeleteSampleTarget(s)}
+                            aria-label={t.common.delete}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </TabsContent>
 
@@ -1131,6 +1686,177 @@ export default function AdminDashboardPage() {
               );
             })()
           )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={sampleDialogOpen} onOpenChange={setSampleDialogOpen}>
+        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>
+              {editingSample ? t.admin.editSample : t.admin.addSample}
+            </DialogTitle>
+            <DialogDescription>{t.admin.samplesDescription}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="sample-title">{t.admin.sampleTitle}</Label>
+              <Input
+                id="sample-title"
+                value={sampleForm.title}
+                onChange={(e) =>
+                  setSampleForm((f) => ({ ...f, title: e.target.value }))
+                }
+                placeholder={t.admin.sampleTitlePlaceholder}
+                maxLength={120}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="sample-content">
+                {t.admin.sampleContent}{" "}
+                <span className="text-destructive">*</span>
+              </Label>
+              <Textarea
+                id="sample-content"
+                rows={4}
+                value={sampleForm.content}
+                onChange={(e) =>
+                  setSampleForm((f) => ({ ...f, content: e.target.value }))
+                }
+                placeholder={t.admin.sampleContentPlaceholder}
+                maxLength={2000}
+              />
+              <p className="text-xs text-muted-foreground">
+                {sampleForm.content.length}/2000
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label>{t.admin.sampleLevel}</Label>
+                <Select
+                  value={sampleForm.level}
+                  onValueChange={(v) =>
+                    setSampleForm((f) => ({ ...f, level: v as SampleLevel }))
+                  }
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="easy">{t.assessment.levelEasy}</SelectItem>
+                    <SelectItem value="medium">{t.assessment.levelMedium}</SelectItem>
+                    <SelectItem value="hard">{t.assessment.levelHard}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="sample-order">{t.admin.sampleOrder}</Label>
+                <Input
+                  id="sample-order"
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={String(sampleForm.sortOrder)}
+                  onChange={(e) =>
+                    setSampleForm((f) => ({
+                      ...f,
+                      sortOrder: Math.max(0, parseInt(e.target.value || "0", 10) || 0),
+                    }))
+                  }
+                />
+                <p className="text-xs text-muted-foreground">
+                  {t.admin.sampleOrderDesc}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium">{t.admin.sampleEnabled}</p>
+                <p className="text-xs text-muted-foreground">
+                  {t.admin.sampleEnabledDesc}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={sampleForm.enabled}
+                aria-label={t.admin.sampleEnabled}
+                disabled={sampleSaving}
+                onClick={() =>
+                  setSampleForm((f) => ({ ...f, enabled: !f.enabled }))
+                }
+                className={cn(
+                  "inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50",
+                  sampleForm.enabled ? "bg-primary" : "bg-input"
+                )}
+              >
+                <span
+                  className={cn(
+                    "pointer-events-none block size-4 rounded-full bg-background shadow-sm transition-transform",
+                    sampleForm.enabled ? "translate-x-[18px]" : "translate-x-0.5"
+                  )}
+                />
+              </button>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setSampleDialogOpen(false)}
+              disabled={sampleSaving}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button
+              onClick={() => void submitSample()}
+              disabled={sampleSaving || !sampleForm.content.trim()}
+            >
+              {sampleSaving && <Loader2 className="size-4 animate-spin" />}
+              {t.common.save}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={!!deleteSampleTarget}
+        onOpenChange={(open) => {
+          if (!open) setDeleteSampleTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t.common.delete}</DialogTitle>
+            <DialogDescription>{t.admin.sampleDeleteConfirm}</DialogDescription>
+          </DialogHeader>
+          {deleteSampleTarget && (
+            <div className="rounded-md bg-muted/50 p-3 text-sm">
+              <div className="font-medium truncate">
+                {deleteSampleTarget.title || deleteSampleTarget.content}
+              </div>
+              {deleteSampleTarget.title && (
+                <div className="text-xs text-muted-foreground line-clamp-2">
+                  {deleteSampleTarget.content}
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setDeleteSampleTarget(null)}
+              disabled={sampleDeleting}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => void confirmDeleteSample()}
+              disabled={sampleDeleting}
+            >
+              {sampleDeleting && <Loader2 className="size-4 animate-spin" />}
+              {t.common.delete}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
