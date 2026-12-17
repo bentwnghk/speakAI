@@ -54,6 +54,9 @@ import type {
   SampleText,
 } from "@/types/assessment";
 import { type AssessmentFilter, filterWords } from "@/types/assessment";
+import { applyMiscue, rescoreFromWords } from "@/lib/miscue";
+
+const AUTO_STOP_SILENCE_MS = 3000;
 
 const SAMPLE_LEVELS: SampleLevel[] = ["easy", "medium", "hard"];
 const SAMPLE_LEVEL_LABEL_KEYS: Record<SampleLevel, string> = {
@@ -256,7 +259,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
         referenceText.trim(),
         SpeechSDK.PronunciationAssessmentGradingSystem.HundredMark,
         SpeechSDK.PronunciationAssessmentGranularity.Phoneme,
-        mode === "auto"
+        false
       );
       pronunciationConfig.phonemeAlphabet = "IPA";
       pronunciationConfig.nbestPhonemeCount = 5;
@@ -270,11 +273,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
 
       pronunciationConfig.applyTo(recognizer);
 
-      if (mode === "auto") {
-        await recognizeOnce(recognizer, SpeechSDK);
-      } else {
-        await recognizeContinuous(recognizer, SpeechSDK);
-      }
+      await recognizeContinuous(recognizer, SpeechSDK, mode === "auto");
     } catch (err) {
       console.error("Assessment error:", err);
       cleanupVolumeMeter();
@@ -289,60 +288,10 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
 
   type SdkTypes = typeof import("microsoft-cognitiveservices-speech-sdk");
 
-  function recognizeOnce(
-    recognizer: import("microsoft-cognitiveservices-speech-sdk").SpeechRecognizer,
-    SpeechSDK: SdkTypes
-  ) {
-    return new Promise<void>((resolve, reject) => {
-      setRecordingState("recording");
-
-      recognizer.recognizeOnceAsync(
-        (recResult) => {
-          recognizerRef.current = null;
-          recognizer.close();
-          audioConfigCleanup();
-
-          if (recResult.reason === SpeechSDK.ResultReason.RecognizedSpeech) {
-            setRecordingState("processing");
-            void stopMediaRecorder().then(({ blob, recordingDurationMs }) => {
-              processResult(recResult, SpeechSDK, blob, recordingDurationMs);
-            });
-            setRecordingState("done");
-            resolve();
-          } else if (recResult.reason === SpeechSDK.ResultReason.NoMatch) {
-            void stopMediaRecorder();
-            setRecordingState("idle");
-            toast.error(at.noSpeech);
-            resolve();
-          } else {
-            void stopMediaRecorder();
-            setRecordingState("idle");
-            if (userStoppedRef.current) {
-              // User pressed Stop intentionally — clean exit, no error
-              resolve();
-            } else {
-              const cancel =
-                SpeechSDK.CancellationDetails.fromResult(recResult);
-              console.error("Recognition canceled:", cancel.errorDetails);
-              reject(new Error("canceled"));
-            }
-          }
-        },
-        (error: string) => {
-          void stopMediaRecorder();
-          recognizerRef.current = null;
-          recognizer.close();
-          audioConfigCleanup();
-          setRecordingState("idle");
-          reject(new Error(error));
-        }
-      );
-    });
-  }
-
   function recognizeContinuous(
     recognizer: import("microsoft-cognitiveservices-speech-sdk").SpeechRecognizer,
-    SpeechSDK: SdkTypes
+    SpeechSDK: SdkTypes,
+    autoStop: boolean
   ) {
     return new Promise<void>((resolve, reject) => {
       const allResults: import("microsoft-cognitiveservices-speech-sdk").SpeechRecognitionResult[] =
@@ -351,8 +300,18 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       // Guard against double-processing if both the stopContinuousRecognitionAsync
       // success callback and the canceled/sessionStopped events fire.
       let finished = false;
+      let stopping = false;
+      let silenceTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearSilenceTimer = () => {
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          silenceTimer = null;
+        }
+      };
 
       const finish = () => {
+        clearSilenceTimer();
         if (finished) return;
         finished = true;
         recognizerRef.current = null;
@@ -372,9 +331,28 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
         resolve();
       };
 
+      const requestStop = () => {
+        if (stopping || finished) return;
+        stopping = true;
+        clearSilenceTimer();
+        setRecordingState("processing");
+        window.__stopAssessment?.();
+      };
+
+      // Auto mode: end the recording after AUTO_STOP_SILENCE_MS of silence
+      // following recognized speech. Any new speech activity restarts the wait,
+      // and nothing is armed until the user has said something.
+      recognizer.recognizing = () => {
+        if (autoStop) clearSilenceTimer();
+      };
+
       recognizer.recognized = (_s, e) => {
         if (e.result.reason === SpeechSDK.ResultReason.RecognizedSpeech) {
           allResults.push(e.result);
+          if (autoStop) {
+            clearSilenceTimer();
+            silenceTimer = setTimeout(requestStop, AUTO_STOP_SILENCE_MS);
+          }
         }
       };
 
@@ -415,9 +393,12 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       // fires reliably once the SDK has fully stopped — use it as the primary
       // result-processing trigger instead of waiting for the canceled event.
       window.__stopAssessment = () => {
+        stopping = true;
+        clearSilenceTimer();
         recognizer.stopContinuousRecognitionAsync(
           finish,
           (err: string) => {
+            clearSilenceTimer();
             if (!finished) {
               finished = true;
               recognizerRef.current = null;
@@ -468,7 +449,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       return JSON.parse(jsonStr) as JsonResult;
     });
 
-    const combinedWords: WordResult[] = [];
+    let combinedWords: WordResult[] = [];
     let totalDuration = 0;
 
     for (const jr of jsonResults) {
@@ -512,84 +493,14 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       .filter(Boolean)
       .join(" ");
 
-    applyMiscueForContinuous(combinedWords, referenceText.trim());
-
-    return { words: combinedWords, scores, displayText, totalDuration };
-  }
-
-  function applyMiscueForContinuous(
-    recognizedWords: WordResult[],
-    refText: string
-  ) {
-    // Strip leading/trailing punctuation (periods, commas, exclamation/question marks,
-    // quotation marks, etc.) so that "year," matches "year" and "'bun" matches "bun".
-    const stripPunct = (w: string) => w.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
-    const refWords = refText
-      .toLowerCase()
-      .split(/\s+/)
-      .map(stripPunct)
-      .filter(Boolean);
-    const recWords = recognizedWords.map((w) =>
-      stripPunct(w.Word.toLowerCase())
+    combinedWords = applyMiscue(combinedWords, referenceText.trim());
+    const finalScores = rescoreFromWords(
+      combinedWords,
+      scores,
+      jsonResults.some((jr) => jr.NBest?.[0]?.PronunciationAssessment?.ProsodyScore != null)
     );
 
-    const matched = new Set<number>();
-
-    for (const refWord of refWords) {
-      for (let ci = 0; ci < recWords.length; ci++) {
-        if (!matched.has(ci) && recWords[ci] === refWord) {
-          matched.add(ci);
-          break;
-        }
-      }
-    }
-
-    for (let ci = 0; ci < recognizedWords.length; ci++) {
-      if (
-        !matched.has(ci) &&
-        recognizedWords[ci].PronunciationAssessment.ErrorType === "None"
-      ) {
-        recognizedWords[ci].PronunciationAssessment.ErrorType = "Insertion";
-      }
-    }
-  }
-
-  function processResult(
-    recResult: import("microsoft-cognitiveservices-speech-sdk").SpeechRecognitionResult,
-    SpeechSDK: SdkTypes,
-    audioBlob: Blob | null,
-    recordingDurationMs: number
-  ) {
-    const jsonStr = recResult.properties.getProperty(
-      SpeechSDK.PropertyId.SpeechServiceResponse_JsonResult
-    );
-    const parsed = JSON.parse(jsonStr) as AssessmentDetailResult;
-    const nbest = parsed.NBest?.[0];
-    if (!nbest) {
-      toast.error(at.noSpeech);
-      return;
-    }
-
-    const paResult =
-      SpeechSDK.PronunciationAssessmentResult.fromResult(recResult);
-
-    const assessment: AssessmentResult = {
-      detailResult: parsed,
-      scores: {
-        AccuracyScore: paResult.accuracyScore,
-        FluencyScore: paResult.fluencyScore,
-        CompletenessScore: paResult.completenessScore,
-        ProsodyScore: paResult.prosodyScore,
-        PronScore: paResult.pronunciationScore,
-      },
-      words: nbest.Words || [],
-      recognizedText: recResult.text || "",
-      durationMs: recordingDurationMs,
-    };
-
-    setResult(assessment);
-    if (audioBlob) setAudioUrl(URL.createObjectURL(audioBlob));
-    void saveAssessment(assessment, audioBlob);
+    return { words: combinedWords, scores: finalScores, displayText, totalDuration };
   }
 
   function processCombinedResult(
@@ -682,18 +593,16 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   function handleStop() {
     userStoppedRef.current = true;
 
-    if (mode === "manual" && window.__stopAssessment) {
-      // Signal Azure to stop continuous recognition. The recognizer.canceled
-      // handler in recognizeContinuous fires asynchronously and handles all
-      // cleanup: closes the recognizer, stops the media recorder, processes
-      // collected results, and updates recording state.
-      // Do NOT close the recognizer here — it must stay alive until canceled fires.
-      // Do NOT call stopMediaRecorder here — the canceled handler does it.
+    if (window.__stopAssessment) {
+      // Signal Azure to stop continuous recognition. The stop callback in
+      // recognizeContinuous handles all cleanup: closes the recognizer, stops
+      // the media recorder, processes collected results, and updates state.
+      // Do NOT close the recognizer here — it must stay alive until it fires.
+      // Do NOT call stopMediaRecorder here — the finish handler does it.
       setRecordingState("processing");
       window.__stopAssessment();
     } else {
-      // Auto mode: close the recognizer (triggers recognizeOnceAsync callback
-      // with cancellation, which resolves silently thanks to userStoppedRef).
+      // Recognition hasn't fully started yet: just tear everything down.
       const recognizer = recognizerRef.current;
       if (recognizer) {
         try {

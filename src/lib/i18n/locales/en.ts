@@ -215,7 +215,7 @@ const en = {
     modeLabel: "Recognition Mode",
     modeAuto: "Auto-detect end",
     modeManual: "Manual stop",
-    modeAutoDesc: "Best for short sentences — stops automatically after silence",
+    modeAutoDesc: "Stops automatically after 3 seconds of silence",
     modeManualDesc: "Best for longer passages — you control when to stop",
     startRecording: "Start Recording",
     stopRecording: "Stop Recording",

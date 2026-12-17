@@ -217,7 +217,7 @@ const zhTW: TranslationKeys = {
     modeLabel: "辨識模式",
     modeAuto: "自動偵測結束",
     modeManual: "手動停止",
-    modeAutoDesc: "適合短句 — 靜音後自動停止",
+    modeAutoDesc: "靜音 3 秒後自動停止",
     modeManualDesc: "適合較長段落 — 由您控制何時停止",
     startRecording: "開始錄音",
     stopRecording: "停止錄音",
