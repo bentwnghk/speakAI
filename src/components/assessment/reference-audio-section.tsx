@@ -1,9 +1,10 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { Volume2, Loader2 } from "lucide-react";
+import { Volume2, Loader2, ChevronDown } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { useCredits } from "@/hooks/use-credits";
 import { VoiceSelect } from "@/components/voice-select";
 import { SpeedSlider } from "@/components/speed-slider";
@@ -30,9 +31,12 @@ interface ReferenceAudioSectionProps {
   onCostUpdate?: (cost: number) => void;
   /** Called after a successful generation so the parent can attach the audio to a not-yet-saved assessment. */
   onGenerated?: (info: GeneratedReferenceAudio) => void;
+  /** Render the heading as a toggle and hide the body until expanded (used on the assessment form). */
+  collapsible?: boolean;
 }
 
-export function ReferenceAudioSection({ referenceText, t, assessmentId, hasReferenceAudio, referenceSegments, paused, onCostUpdate, onGenerated }: ReferenceAudioSectionProps) {
+export function ReferenceAudioSection({ referenceText, t, assessmentId, hasReferenceAudio, referenceSegments, paused, onCostUpdate, onGenerated, collapsible = false }: ReferenceAudioSectionProps) {
+  const [open, setOpen] = useState(true);
   const [refAudioUrl, setRefAudioUrl] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [voice, setVoice] = useState("Female 1");
@@ -132,13 +136,29 @@ export function ReferenceAudioSection({ referenceText, t, assessmentId, hasRefer
     }
   }
 
-  return (
-    <div className="space-y-4">
-      <div>
-        <h3 className="text-sm font-semibold">{t.listenToReference}</h3>
-        <p className="text-xs text-muted-foreground">{t.listenToReferenceDesc}</p>
-      </div>
+  function toggleOpen() {
+    // Collapsing unmounts the player (stopping playback) — drop the frozen
+    // karaoke view with it so re-expanding starts from a clean player state.
+    if (open) setKaraokeActive(false);
+    setOpen(!open);
+  }
 
+  const heading = (
+    <>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm font-semibold">{t.listenToReference}</span>
+        <span className="block text-xs text-muted-foreground">{t.listenToReferenceDesc}</span>
+      </span>
+      {collapsible && (
+        <ChevronDown
+          className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")}
+        />
+      )}
+    </>
+  );
+
+  const body = (
+    <>
       {refAudioUrl && (
         <div className="space-y-3">
           {(karaokeActive && (refSegments.length > 0 || (referenceSegments?.length ?? 0) > 0)) ? (
@@ -184,6 +204,29 @@ export function ReferenceAudioSection({ referenceText, t, assessmentId, hasRefer
           </>
         )}
       </Button>
+    </>
+  );
+
+  if (collapsible) {
+    return (
+      <div className="space-y-4">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={toggleOpen}
+          className="-mx-1 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-accent/50"
+        >
+          {heading}
+        </button>
+        {open && body}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <div>{heading}</div>
+      {body}
     </div>
   );
 }

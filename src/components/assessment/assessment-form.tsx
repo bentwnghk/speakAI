@@ -830,6 +830,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
             paused={recordingState === "recording"}
             onCostUpdate={handleWordCost}
             onGenerated={handleRefGenerated}
+            collapsible
           />
 
           <Separator />
