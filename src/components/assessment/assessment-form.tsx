@@ -55,6 +55,7 @@ import type {
 } from "@/types/assessment";
 import { type AssessmentFilter, filterWords } from "@/types/assessment";
 import { applyMiscue, rescoreFromWords } from "@/lib/miscue";
+import { MicPump } from "@/lib/mic-pump";
 
 const AUTO_STOP_SILENCE_MS = 3000;
 
@@ -149,8 +150,8 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   const audioChunksRef = useRef<Blob[]>([]);
   const recognizerRef = useRef<import("microsoft-cognitiveservices-speech-sdk").SpeechRecognizer | null>(null);
   const recordStartRef = useRef(0);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const rafRef = useRef<number>(0);
+  const pumpRef = useRef<MicPump | null>(null);
+  const pushStreamRef = useRef<import("microsoft-cognitiveservices-speech-sdk").PushAudioInputStream | null>(null);
   const micLevelRef = useRef<number>(0);
 
   // Text is locked once practice has started in this session — reference audio
@@ -163,39 +164,20 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
     ? referenceText.trim().split(/\s+/).length
     : 0;
 
-  function setupVolumeMeter(stream: MediaStream) {
-    const audioCtx = new AudioContext();
-    audioCtxRef.current = audioCtx;
-    const source = audioCtx.createMediaStreamSource(stream);
-    const analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 256;
-    source.connect(analyser);
-
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-    const update = () => {
-      analyser.getByteTimeDomainData(dataArray);
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        const v = (dataArray[i] - 128) / 128;
-        sum += v * v;
-      }
-      const rms = Math.sqrt(sum / dataArray.length);
-      const target = Math.min(1, rms * 4);
-      micLevelRef.current = micLevelRef.current * 0.6 + target * 0.4;
-      rafRef.current = requestAnimationFrame(update);
-    };
-    rafRef.current = requestAnimationFrame(update);
-  }
-
-  function cleanupVolumeMeter() {
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
+  // Tears down everything the mic feeds: the PCM pump (level meter +
+  // recognition stream) and the recognizer's push stream.
+  function cleanupAudioPipeline() {
+    if (pumpRef.current) {
+      pumpRef.current.stop();
+      pumpRef.current = null;
     }
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
+    if (pushStreamRef.current) {
+      try {
+        pushStreamRef.current.close();
+      } catch {
+        /* already closed */
+      }
+      pushStreamRef.current = null;
     }
     micLevelRef.current = 0;
   }
@@ -211,17 +193,45 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
     setHasRecorded(true);
     audioChunksRef.current = [];
 
-    let mediaRecorder: MediaRecorder | null = null;
+    // The auth token and the SDK bundle are both needed before recognition can
+    // start — request them in parallel with opening the mic instead of after
+    // it, so the recognizer starts as soon as possible.
+    const prepPromise = Promise.all([
+      fetch("/api/speech/token").then(
+        async (res): Promise<{ token: string; region: string }> => {
+          if (!res.ok) throw new Error("token");
+          return (await res.json()) as { token: string; region: string };
+        }
+      ),
+      import("microsoft-cognitiveservices-speech-sdk"),
+    ]);
+    // If the mic fails below we bail before awaiting this; keep the rejection
+    // handled so it never surfaces as an unhandled promise rejection.
+    void prepPromise.catch(() => {});
+
+    let pump: MicPump | null = null;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      setupVolumeMeter(stream);
+
+      // Tap the mic PCM the moment it opens. The pump feeds the volume meter
+      // now and the recognizer once attached (below), buffering audio until
+      // then — without this, everything spoken while the token fetch, SDK
+      // load, and WebSocket handshake were still in flight would be missing
+      // from the recognized text.
+      pump = new MicPump(stream, {
+        onLevel: (level) => {
+          micLevelRef.current = level;
+        },
+      });
+      pumpRef.current = pump;
+
       const mimeType = MediaRecorder.isTypeSupported("audio/mp4")
         ? "audio/mp4"
         : MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
           ? "audio/webm;codecs=opus"
           : undefined;
-      mediaRecorder = mimeType
+      const mediaRecorder = mimeType
         ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
@@ -231,19 +241,16 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       mediaRecorder.start(250);
       recordStartRef.current = Date.now();
     } catch {
+      cleanupAudioPipeline();
       toast.error(at.micDenied);
       setRecordingState("idle");
       return;
     }
 
-    try {
-      const tokenRes = await fetch("/api/speech/token");
-      if (!tokenRes.ok) throw new Error("token");
-      const tokenData = (await tokenRes.json()) as { token: string; region: string };
+    if (!pump) return; // unreachable — the mic-failure catch above returns
 
-      const SpeechSDK = await import(
-        "microsoft-cognitiveservices-speech-sdk"
-      );
+    try {
+      const [tokenData, SpeechSDK] = await prepPromise;
 
       const speechConfig = SpeechSDK.SpeechConfig.fromAuthorizationToken(
         tokenData.token,
@@ -251,7 +258,15 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       );
       speechConfig.speechRecognitionLanguage = "en-US";
 
-      const audioConfig = SpeechSDK.AudioConfig.fromDefaultMicrophoneInput();
+      // Recognize from a push stream fed by the pump instead of the SDK's own
+      // mic capture: the recorder and the recognizer share one getUserMedia
+      // stream, and audio buffered while the service connection was being
+      // established still gets recognized.
+      const pushStream = SpeechSDK.AudioInputStream.createPushStream();
+      pushStreamRef.current = pushStream;
+      pump.attachWriter((data) => pushStream.write(data));
+
+      const audioConfig = SpeechSDK.AudioConfig.fromStreamInput(pushStream);
 
       const pronunciationConfig = new SpeechSDK.PronunciationAssessmentConfig(
         referenceText.trim(),
@@ -271,10 +286,11 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
 
       pronunciationConfig.applyTo(recognizer);
 
-      await recognizeContinuous(recognizer, SpeechSDK, mode === "auto");
+      await recognizeContinuous(recognizer, SpeechSDK, mode === "auto", pushStream);
     } catch (err) {
       console.error("Assessment error:", err);
-      cleanupVolumeMeter();
+      cleanupAudioPipeline();
+      void stopMediaRecorder();
       setRecordingState("idle");
       if (err instanceof Error && err.message === "token") {
         toast.error(at.tokenError);
@@ -289,7 +305,8 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   function recognizeContinuous(
     recognizer: import("microsoft-cognitiveservices-speech-sdk").SpeechRecognizer,
     SpeechSDK: SdkTypes,
-    autoStop: boolean
+    autoStop: boolean,
+    pushStream: import("microsoft-cognitiveservices-speech-sdk").PushAudioInputStream
   ) {
     return new Promise<void>((resolve, reject) => {
       const allResults: import("microsoft-cognitiveservices-speech-sdk").SpeechRecognitionResult[] =
@@ -393,10 +410,22 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
       window.__stopAssessment = () => {
         stopping = true;
         clearSilenceTimer();
+        setRecordingState("processing");
+        // Stop feeding the stream and close it so the service consumes any
+        // audio still queued in the push stream (e.g. captured before the
+        // connection opened) before the session is finalized.
+        pumpRef.current?.detachWriter();
+        try {
+          pushStream.close();
+        } catch {
+          /* already closed */
+        }
         recognizer.stopContinuousRecognitionAsync(
           finish,
           (err: string) => {
             clearSilenceTimer();
+            // Only tear down here if finish() hasn't already run (it may run
+            // first via the end-of-stream path once the stream is closed).
             if (!finished) {
               finished = true;
               recognizerRef.current = null;
@@ -404,8 +433,8 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
               audioConfigCleanup();
               void stopMediaRecorder();
               setRecordingState("idle");
+              reject(new Error(err));
             }
-            reject(new Error(err));
           }
         );
       };
@@ -413,7 +442,7 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   }
 
   function stopMediaRecorder(): Promise<{ blob: Blob | null; recordingDurationMs: number }> {
-    cleanupVolumeMeter();
+    cleanupAudioPipeline();
     const recorder = mediaRecorderRef.current;
     const duration = recordStartRef.current > 0 ? Date.now() - recordStartRef.current : 0;
     recordStartRef.current = 0;
