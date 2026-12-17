@@ -148,7 +148,6 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   }, []);
   const audioChunksRef = useRef<Blob[]>([]);
   const recognizerRef = useRef<import("microsoft-cognitiveservices-speech-sdk").SpeechRecognizer | null>(null);
-  const userStoppedRef = useRef(false);
   const recordStartRef = useRef(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number>(0);
@@ -211,7 +210,6 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
     setRecordingState("recording");
     setHasRecorded(true);
     audioChunksRef.current = [];
-    userStoppedRef.current = false;
 
     let mediaRecorder: MediaRecorder | null = null;
 
@@ -591,8 +589,6 @@ export function AssessmentForm({ pricePerMinHkd, initialText = "" }: { pricePerM
   }
 
   function handleStop() {
-    userStoppedRef.current = true;
-
     if (window.__stopAssessment) {
       // Signal Azure to stop continuous recognition. The stop callback in
       // recognizeContinuous handles all cleanup: closes the recognizer, stops
